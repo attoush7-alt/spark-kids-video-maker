@@ -1,0 +1,46 @@
+
+name: SPARK KIDS Video Renderer
+
+on:
+  repository_dispatch:
+    types:
+      - spark-kids-render
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          pip install requests
+
+      - name: Generate Story Video
+        env:
+          AGNES_API_KEY: ${{ secrets.AGNES_API_KEY }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: python render.py
+
+      - name: Upload Video
+        uses: actions/upload-artifact@v4
+        with:
+          name: spark-kids-video
+          path: output/spark-kids.mp4
+          if-no-files-found: error
+          retention-days: 7
