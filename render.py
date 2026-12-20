@@ -6,6 +6,10 @@ import subprocess
 import requests
 from pathlib import Path
 
+# =====================================
+# SPARK KIDS - VIDEO RENDERER
+# =====================================
+
 API_KEY = os.environ.get("AGNES_API_KEY", "").strip()
 
 BASE_URL = "https://apihub.agnes-ai.com"
@@ -13,6 +17,7 @@ CREATE_URL = f"{BASE_URL}/v1/videos"
 STATUS_URL = f"{BASE_URL}/agnesapi"
 
 MODEL = "agnes-video-2.5-flash"
+
 OUTPUT_DIR = Path("output")
 OUTPUT_FILE = OUTPUT_DIR / "spark-kids.mp4"
 
@@ -27,7 +32,12 @@ def stop(message):
     raise RuntimeError(message)
 
 
+# =====================================
+# READ STORY FROM GITHUB EVENT
+# =====================================
+
 def load_story():
+
     event_path = os.environ.get("GITHUB_EVENT_PATH")
 
     if not event_path or not Path(event_path).exists():
@@ -46,10 +56,18 @@ def load_story():
     if not isinstance(scenes, list) or len(scenes) != 6:
         stop("The story must contain exactly 6 scenes.")
 
+    print("Story:", story.get("title", "Untitled"))
+    print("Scenes found:", len(scenes))
+
     return scenes
 
 
+# =====================================
+# SEND SCENE TO AGNES AI
+# =====================================
+
 def create_video(prompt, scene_number):
+
     payload = {
         "model": MODEL,
         "prompt": prompt,
@@ -59,6 +77,8 @@ def create_video(prompt, scene_number):
         "aspect_ratio": "9:16",
         "n": 1
     }
+
+    print(f"Sending scene {scene_number} to AgnesAI...")
 
     response = requests.post(
         CREATE_URL,
@@ -70,27 +90,44 @@ def create_video(prompt, scene_number):
     if not response.ok:
         stop(
             f"Scene {scene_number} creation failed: "
-            f"{response.status_code} {response.text[:1000]}"
+            f"HTTP {response.status_code}: {response.text[:1500]}"
         )
 
-    data = response.json()
-    print(f"Scene {scene_number} response: {data}")
+    try:
+        data = response.json()
+    except ValueError:
+        stop(f"AgnesAI returned invalid JSON for scene {scene_number}.")
+
+    print(f"Scene {scene_number} creation response:", data)
+
+    result = data.get("data", data)
+
+    if not isinstance(result, dict):
+        stop(f"Unexpected response for scene {scene_number}: {data}")
 
     video_id = (
-        data.get("video_id")
+        result.get("video_id")
+        or result.get("id")
+        or data.get("video_id")
         or data.get("id")
-        or data.get("data", {}).get("video_id")
-        or data.get("data", {}).get("id")
     )
 
     if not video_id:
-        stop(f"Could not find video_id for scene {scene_number}.")
+        stop(f"AgnesAI did not return a video ID for scene {scene_number}.")
 
     return video_id
 
 
+# =====================================
+# WAIT FOR VIDEO GENERATION
+# =====================================
+
 def get_video_url(video_id, scene_number):
+
+    print(f"Waiting for scene {scene_number}...")
+
     for attempt in range(60):
+
         response = requests.get(
             STATUS_URL,
             headers=HEADERS,
@@ -103,19 +140,26 @@ def get_video_url(video_id, scene_number):
 
         if not response.ok:
             print(
-                f"Scene {scene_number}: status request "
-                f"{response.status_code}: {response.text[:500]}"
+                f"Status request failed for scene {scene_number}: "
+                f"{response.status_code}"
             )
             time.sleep(15)
             continue
 
-        data = response.json()
-        print(f"Scene {scene_number} status: {data}")
+        try:
+            data = response.json()
+        except ValueError:
+            print("Invalid status response.")
+            time.sleep(15)
+            continue
 
-        if isinstance(data.get("data"), dict):
-            result = data["data"]
-        else:
-            result = data
+        print(f"Scene {scene_number} status response:", data)
+
+        result = data.get("data", data)
+
+        if not isinstance(result, dict):
+            time.sleep(15)
+            continue
 
         status = str(result.get("status", "")).lower()
 
@@ -125,31 +169,55 @@ def get_video_url(video_id, scene_number):
             or result.get("videoUrl")
         )
 
-        if video_url and status in ("completed", "success", "succeeded", "finished"):
+        if video_url and status in (
+            "completed",
+            "success",
+            "succeeded",
+            "finished"
+        ):
             return video_url
 
         if status in ("failed", "error", "cancelled"):
-            stop(f"Scene {scene_number} generation failed: {data}")
+            stop(
+                f"Scene {scene_number} generation failed: {data}"
+            )
 
         time.sleep(15)
 
-    stop(f"Scene {scene_number} timed out waiting for video.")
+    stop(f"Scene {scene_number} timed out.")
 
+
+# =====================================
+# DOWNLOAD VIDEO
+# =====================================
 
 def download_video(url, destination):
-    response = requests.get(url, timeout=180)
+
+    response = requests.get(
+        url,
+        timeout=180
+    )
+
     response.raise_for_status()
 
     with open(destination, "wb") as file:
         file.write(response.content)
 
-    if destination.stat().st_size == 0:
-        stop(f"Downloaded file is empty: {destination}")
+    if not destination.exists() or destination.stat().st_size == 0:
+        stop(f"Downloaded video is empty: {destination}")
 
+    print(f"Downloaded: {destination}")
+
+
+# =====================================
+# RENDER ONE SCENE
+# =====================================
 
 def render_scene(scene, index):
+
     prompt = (
-        scene.get("prompt")
+        scene.get("visual_prompt_en")
+        or scene.get("prompt")
         or scene.get("visual_prompt")
         or scene.get("description")
         or scene.get("text")
@@ -158,24 +226,45 @@ def render_scene(scene, index):
     if not prompt:
         stop(f"Scene {index} has no prompt or description.")
 
-    print(f"Creating scene {index}...")
+    print("=" * 50)
+    print(f"GENERATING SCENE {index}/6")
+    print(prompt)
+    print("=" * 50)
 
     video_id = create_video(prompt, index)
-    video_url = get_video_url(video_id, index)
+
+    video_url = get_video_url(
+        video_id,
+        index
+    )
 
     destination = OUTPUT_DIR / f"scene_{index:02d}.mp4"
-    download_video(video_url, destination)
+
+    download_video(
+        video_url,
+        destination
+    )
 
     return destination
 
 
+# =====================================
+# COMBINE SIX SCENES
+# =====================================
+
 def combine_videos(scene_files):
+
     list_file = OUTPUT_DIR / "files.txt"
 
     with open(list_file, "w", encoding="utf-8") as file:
+
         for path in scene_files:
+
             safe_path = str(path.resolve()).replace("'", "'\\''")
-            file.write(f"file '{safe_path}'\n")
+
+            file.write(
+                f"file '{safe_path}'\n"
+            )
 
     command = [
         "ffmpeg",
@@ -194,28 +283,53 @@ def combine_videos(scene_files):
         str(OUTPUT_FILE)
     ]
 
-    subprocess.run(command, check=True)
+    print("Combining all scenes...")
+
+    subprocess.run(
+        command,
+        check=True
+    )
 
     if not OUTPUT_FILE.exists() or OUTPUT_FILE.stat().st_size == 0:
         stop("Final video was not created.")
 
+    print("FINAL VIDEO CREATED:", OUTPUT_FILE)
+
+
+# =====================================
+# MAIN
+# =====================================
 
 def main():
+
+    print("STARTING SPARK KIDS RENDERER")
+
     if not API_KEY:
         stop("AGNES_API_KEY GitHub secret is missing.")
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    OUTPUT_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
     scenes = load_story()
+
     scene_files = []
 
     for index, scene in enumerate(scenes, start=1):
-        scene_files.append(render_scene(scene, index))
+
+        scene_file = render_scene(
+            scene,
+            index
+        )
+
+        scene_files.append(scene_file)
 
     combine_videos(scene_files)
 
-    print("SPARK KIDS video created successfully.")
-    print(f"Output: {OUTPUT_FILE}")
+    print("=" * 50)
+    print("SPARK KIDS RENDER COMPLETED SUCCESSFULLY")
+    print("=" * 50)
 
 
 if __name__ == "__main__":
